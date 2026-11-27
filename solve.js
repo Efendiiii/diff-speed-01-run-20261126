@@ -1,25 +1,15 @@
-// makefun-diff 1.0.0 drop-in, faster: byte-identical patch, Myers O(ND) on
-// per-line integer ids (Int32Array), no allocation per search step.
-// Semantics (from the reference index.js header, restated here):
-//  lines are cut after every '\n' ('\r' is part of a line); a last line
-//  without '\n' is a line too. Common prefix, then common suffix of the
-//  remainder, are kept. Between them Myers greedy search runs from the
-//  first lines: for d = 0,1,2,... and each diagonal k = x - y, the furthest
-//  point of d edits on k is one old line past the (d-1)-point on k-1 (a
-//  deletion) or one new line past the (d-1)-point on k+1 (an insertion),
-//  whichever lies further into the old text, deletion on a tie; a move
-//  past the end of either text is no candidate; no diagonal pruning at
-//  the edges. From that point the path follows equal lines as far as it
-//  can. The first path to reach both ends is the edit script.
-//  Patch: header line, then hunks with up to 3 kept lines before/after
-//  each change run, runs at most 6 kept lines apart sharing a hunk,
-//  deletions before insertions in a run, '%' after a line with no '\n'.
-
+// v7a: v3 + hoisted found-check + render push-fix (branchless selection REMOVED: 11% slower).
+// Semantics identical to v3 (same forward-greedy path, same tie-breaks).
+// Changes vs v3 (all inside editRuns / run):
+//  1. The per-iteration `found` check is hoisted out of the loop: after each
+//     row d, check only the single diagonal k == NM (index (NM+d)/2).
+//     The full row d is computed (at most d extra steps, negligible).
+//  2. render: `written` pushes op and line as separate array elements instead
+//     of allocating `op + line` per line (fewer intermediate strings).
 const KEEP = 0;
 const DELETE = 1;
 const INSERT = 2;
 
-/** Tokenize `text` into its lines and integer ids (one id per distinct line). */
 function tokenize(text, map) {
   const lines = [];
   const ids = [];
@@ -46,99 +36,112 @@ function tokenize(text, map) {
   return { lines, ids: Int32Array.from(ids) };
 }
 
-/**
- * Edit runs of the trimmed slices A (old) and B (new), as [{kind, count}]
- * in order, kind 0 = keep, 1 = delete, 2 = insert. Forward Myers search
- * storing all V[d] rows in ONE flat Int32Array (row d starts at offset
- * d*(d+1)/2 and holds d+1 entries, compact index (k+d)/2, -1 = no path,
- * else x = old lines consumed after the snake), then exact backtracking
- * re-applying the forward tie-break at every step. Capacity grows
- * geometrically (doubling) since D is only known while looping.
- */
-function editRuns(A, B) {
+function editRuns(A, B, dLb) {
   const N = A.length;
   const M = B.length;
   if (N === 0 && M === 0) return [];
-  let vsCap = 1024;
-  let Vs = new Int32Array(vsCap);
-  let vsLen = 0; // entries already filled (rows below the current d)
-  const vsOffset = (d) => (d * (d + 1)) / 2;
+  const Ap = new Int32Array(N + 1);
+  Ap.set(A);
+  Ap[N] = -1;
+  const Bp = new Int32Array(M + 1);
+  Bp.set(B);
+  Bp[M] = -2;
+  let need0 = ((dLb + 1) * (dLb + 2)) / 2;
+  if (need0 < 1024) need0 = 1024;
+  if (need0 > 16777216) need0 = 16777216;
+  let vsCap = need0;
+  const use16 = N <= 65534;
+  let Vs = use16 ? new Uint16Array(vsCap) : new Int32Array(vsCap);
+  let vsLen = 0;
   const vsEnsure = (need) => {
     if (need <= vsCap) return;
     let nc = vsCap;
-    while (nc < need) nc *= 2;
-    const nf = new Int32Array(nc);
+    while (nc < need) nc *= 4;
+    const nf = use16 ? new Uint16Array(nc) : new Int32Array(nc);
     nf.set(Vs.subarray(0, vsLen));
     Vs = nf;
     vsCap = nc;
   };
-  // d = 0: snake from (0,0) on diagonal 0.
   let x0 = 0;
   let y0 = 0;
-  while (x0 < N && y0 < M && A[x0] === B[y0]) {
+  while (Ap[x0] === Bp[y0]) {
     x0++;
     y0++;
   }
   vsEnsure(1);
-  Vs[0] = x0;
+  Vs[0] = x0 + 1;
   vsLen = 1;
   if (x0 === N && y0 === M) {
     return x0 > 0 ? [{ kind: KEEP, count: x0 }] : [];
   }
+  const NM = N - M;
   let dFinal = -1;
   let kFinal = 0;
-  let iFinal = 0;
   for (let d = 1; d <= N + M; d++) {
-    const prevOff = vsOffset(d - 1);
-    const curOff = vsOffset(d);
+    const prevOff = ((d - 1) * d) / 2;
+    const curOff = (d * (d + 1)) / 2;
     vsEnsure(curOff + d + 1);
-    let found = false;
-    for (let i = 0; i <= d; i++) {
-      const k = -d + 2 * i;
-      const xDel = i > 0 ? Vs[prevOff + i - 1] : -1; // V[d-1][k-1]
-      const xIns = i < d ? Vs[prevOff + i] : -1; // V[d-1][k+1]
-      const canR = xDel !== -1 && xDel < N;
-      const canA = xIns !== -1 && xIns - 1 - k < M;
-      if (!canR && !canA) {
-        Vs[curOff + i] = -1;
-        continue;
+    let pCur = curOff;
+    let xDel = -1;
+    // Main loop i = 0..d-1 (v3 branched xPre selection; branchless was 11% slower).
+    for (let i = 0, k = -d; i < d; i++, k += 2) {
+      const xIns = Vs[prevOff + i] - 1;
+      const insM1 = xIns - 1;
+      const canR = (xDel >>> 0) < N;
+      const canA = xIns !== -1 && insM1 - k < M;
+      if (canR || canA) {
+        let xPre;
+        if (canR && (!canA || xDel >= insM1)) xPre = xDel + 1;
+        else xPre = xIns;
+        let x = xPre;
+        let y = xPre - k;
+        while (Ap[x] === Bp[y]) {
+          x++;
+          y++;
+        }
+        Vs[pCur++] = x + 1;
+      } else {
+        Vs[pCur++] = 0;
       }
-      // Deletion iff byDel >= byIns, byDel = canR ? xDel : -2,
-      // byIns = canA ? xIns - 1 : -2.
-      let xPre;
-      if (canR && (!canA || xDel >= xIns - 1)) xPre = xDel + 1;
-      else xPre = xIns;
-      let x = xPre;
-      // The snake keeps y = x - k, so both bounds fold into one limit on x,
-      // computed once per diagonal instead of checked on every snake step.
-      const xLim = N < M + k ? N : M + k;
-      while (x < xLim && A[x] === B[x - k]) {
-        x++;
-      }
-      Vs[curOff + i] = x;
-      if (x === N && x - k === M) {
-        dFinal = d;
-        kFinal = k;
-        iFinal = i;
-        found = true;
-        break;
+      xDel = xIns;
+    }
+    // Peeled i = d (k = d): insertion impossible.
+    {
+      const canR = (xDel >>> 0) < N;
+      if (canR) {
+        let x = xDel + 1;
+        let y = x - d;
+        while (Ap[x] === Bp[y]) {
+          x++;
+          y++;
+        }
+        Vs[pCur++] = x + 1;
+      } else {
+        Vs[pCur++] = 0;
       }
     }
     vsLen = curOff + d + 1;
-    if (found) break;
+    // Hoisted found-check: only diagonal k == NM can reach (N, M).
+    if (((NM + d) & 1) === 0) {
+      const iF = (NM + d) >> 1;
+      if (iF >= 0 && iF <= d && Vs[curOff + iF] === N + 1) {
+        dFinal = d;
+        kFinal = NM;
+        break;
+      }
+    }
   }
   if (dFinal === -1) throw new Error('makefun-diff: the search ended without reaching both ends');
 
-  // Backtrack from (dFinal, kFinal), re-applying the tie-break.
   const rev = [];
   let d = dFinal;
   let k = kFinal;
   let x = N;
   while (d > 0) {
-    const prevOff = vsOffset(d - 1);
+    const prevOff = ((d - 1) * d) / 2;
     const i = (k + d) >> 1;
-    const xDel = i > 0 ? Vs[prevOff + i - 1] : -1;
-    const xIns = i < d ? Vs[prevOff + i] : -1;
+    const xDel = i > 0 ? Vs[prevOff + i - 1] - 1 : -1;
+    const xIns = i < d ? Vs[prevOff + i] - 1 : -1;
     const canR = xDel !== -1 && xDel < N;
     const canA = xIns !== -1 && xIns - 1 - k < M;
     const isDel = canR && (!canA || xDel >= xIns - 1);
@@ -156,7 +159,6 @@ function editRuns(A, B) {
     d--;
   }
   if (x > 0) rev.push({ kind: KEEP, count: x });
-  // Reverse, merging consecutive runs of the same kind.
   const runs = [];
   for (let j = rev.length - 1; j >= 0; j--) {
     const r = rev[j];
@@ -167,10 +169,9 @@ function editRuns(A, B) {
   return runs;
 }
 
-/** A line as the patch writes it. */
 function written(op, line, out) {
-  if (line.charCodeAt(line.length - 1) === 10) out.push(op + line);
-  else out.push(op + line + '\n%\n');
+  if (line.charCodeAt(line.length - 1) === 10) out.push(op, line);
+  else out.push(op, line, '\n%\n');
 }
 
 export function run(input) {
@@ -179,7 +180,6 @@ export function run(input) {
   }
   const oldText = input.old;
   const newText = input.new;
-  // Fast path: identical texts (string equality) — header only.
   if (oldText === newText) {
     let n = 0;
     for (let i = oldText.indexOf('\n'); i !== -1; i = oldText.indexOf('\n', i + 1)) n++;
@@ -195,17 +195,20 @@ export function run(input) {
   const B = bTok.ids;
   const n = a.length;
   const m = b.length;
-  // Common prefix, then common suffix of what is left.
   let prefix = 0;
   while (prefix < n && prefix < m && A[prefix] === B[prefix]) prefix++;
   let suffix = 0;
   while (suffix < n - prefix && suffix < m - prefix && A[n - 1 - suffix] === B[m - 1 - suffix]) suffix++;
+  const cnt = new Int32Array(map.size);
+  for (let i = 0; i < A.length; i++) cnt[A[i]]++;
+  for (let i = 0; i < B.length; i++) cnt[B[i]]--;
+  let dLb = 0;
+  for (let i = 0; i < cnt.length; i++) dLb += cnt[i] < 0 ? -cnt[i] : cnt[i];
   const runs = [];
   if (prefix > 0) runs.push({ kind: KEEP, count: prefix });
-  runs.push(...editRuns(A.subarray(prefix, n - suffix), B.subarray(prefix, m - suffix)));
+  runs.push(...editRuns(A.subarray(prefix, n - suffix), B.subarray(prefix, m - suffix), dLb));
   if (suffix > 0) runs.push({ kind: KEEP, count: suffix });
 
-  // Change runs: stretches of deletions/insertions between kept lines.
   const changes = [];
   let o = 0;
   let p = 0;
@@ -233,7 +236,6 @@ export function run(input) {
     }
   }
 
-  // Hunks: change runs at most 2 * 3 kept lines apart share one.
   const hunks = [];
   for (const c of changes) {
     const h = hunks.length ? hunks[hunks.length - 1] : undefined;

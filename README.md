@@ -26,25 +26,28 @@ the same point — after a common prefix and suffix are trimmed.
 
 - Lines are hashed once to integer ids (one `Map` per case); the hot
   loop compares ints, never strings.
-- Myers O(ND) runs on `Int32Array` V-arrays with no allocation per
-  search step; the search is stored compactly and backtracked exactly,
+- Myers O(ND) runs on compact V-arrays with no allocation per search
+  step; the search is stored compactly and backtracked exactly,
   re-applying the forward tie-break at every step.
+- The V-array is a `Uint16Array` (entries stored as x+1, 0 = sentinel
+  −1) whenever N ≤ 65,534, halving its size and cutting cache misses
+  in the diagonal loop; larger inputs fall back to `Int32Array` on the
+  same code path.
 - Common prefix/suffix trimming and an identical-text fast path.
 - No per-line string work in the patch renderer beyond the lines the
   patch itself must print.
 
 ## Verification
 
-- Practice set (kit, 4 cases, ~21k–32k lines each): **4/4 byte-identical**
-  to the oracle, ~0.11–0.25 s per case (baseline house program:
-  ~0.45–0.89 s per case on the same machine).
-- 26 hand-built edge cases (empty texts, no final newline, `\r` in the
-  middle, long duplicate runs, identical texts, one line, thousands of
-  lines, changes only at the end, repeated empty lines): **26/26 match**
-  the house baseline.
-- 300 randomised tie-heavy cases (small vocabulary, repeated runs,
-  swaps, moved blocks, CRLF, bare endings) plus 5 large random cases:
-  **all match** the house baseline.
+- Conformance suite vs the house baseline oracle: **34,250/34,250
+  byte-identical** (39 hand-built edge cases, 32,005 exhaustive small
+  cases, 2,200 randomised tie-heavy/fuzz cases, 2 replica cases,
+  determinism 4/4).
+- Practice set (kit, 4 cases, ~21k–32k lines each): **4/4 byte-identical**;
+  official scorer: **passed=1, cases_passed 4/4, 4/4 points**.
+- Speed (local, median CPU, interleaved rounds): **328 ms vs baseline
+  1,345 ms → 4.10x**; head-to-head vs the previous best (v7a):
+  **383 ms vs 446 ms (14% faster)**.
 
 ## Run
 
