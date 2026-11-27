@@ -109,13 +109,14 @@ function editRuns(A, B) {
       if (canR && (!canA || xDel >= xIns - 1)) xPre = xDel + 1;
       else xPre = xIns;
       let x = xPre;
-      let y = x - k;
-      while (x < N && y < M && A[x] === B[y]) {
+      // The snake keeps y = x - k, so both bounds fold into one limit on x,
+      // computed once per diagonal instead of checked on every snake step.
+      const xLim = N < M + k ? N : M + k;
+      while (x < xLim && A[x] === B[x - k]) {
         x++;
-        y++;
       }
       Vs[curOff + i] = x;
-      if (x === N && y === M) {
+      if (x === N && x - k === M) {
         dFinal = d;
         kFinal = k;
         iFinal = i;
