@@ -49,15 +49,29 @@ function tokenize(text, map) {
 /**
  * Edit runs of the trimmed slices A (old) and B (new), as [{kind, count}]
  * in order, kind 0 = keep, 1 = delete, 2 = insert. Forward Myers search
- * storing V[d] (Int32Array, compact index (k+d)/2, -1 = no path, else
- * x = old lines consumed after the snake), then exact backtracking
- * re-applying the forward tie-break at every step.
+ * storing all V[d] rows in ONE flat Int32Array (row d starts at offset
+ * d*(d+1)/2 and holds d+1 entries, compact index (k+d)/2, -1 = no path,
+ * else x = old lines consumed after the snake), then exact backtracking
+ * re-applying the forward tie-break at every step. Capacity grows
+ * geometrically (doubling) since D is only known while looping.
  */
 function editRuns(A, B) {
   const N = A.length;
   const M = B.length;
   if (N === 0 && M === 0) return [];
-  const Vs = [];
+  let vsCap = 1024;
+  let Vs = new Int32Array(vsCap);
+  let vsLen = 0; // entries already filled (rows below the current d)
+  const vsOffset = (d) => (d * (d + 1)) / 2;
+  const vsEnsure = (need) => {
+    if (need <= vsCap) return;
+    let nc = vsCap;
+    while (nc < need) nc *= 2;
+    const nf = new Int32Array(nc);
+    nf.set(Vs.subarray(0, vsLen));
+    Vs = nf;
+    vsCap = nc;
+  };
   // d = 0: snake from (0,0) on diagonal 0.
   let x0 = 0;
   let y0 = 0;
@@ -65,9 +79,9 @@ function editRuns(A, B) {
     x0++;
     y0++;
   }
-  const v0 = new Int32Array(1);
-  v0[0] = x0;
-  Vs.push(v0);
+  vsEnsure(1);
+  Vs[0] = x0;
+  vsLen = 1;
   if (x0 === N && y0 === M) {
     return x0 > 0 ? [{ kind: KEEP, count: x0 }] : [];
   }
@@ -75,17 +89,18 @@ function editRuns(A, B) {
   let kFinal = 0;
   let iFinal = 0;
   for (let d = 1; d <= N + M; d++) {
-    const prev = Vs[d - 1];
-    const cur = new Int32Array(d + 1);
+    const prevOff = vsOffset(d - 1);
+    const curOff = vsOffset(d);
+    vsEnsure(curOff + d + 1);
     let found = false;
     for (let i = 0; i <= d; i++) {
       const k = -d + 2 * i;
-      const xDel = i > 0 ? prev[i - 1] : -1; // V[d-1][k-1]
-      const xIns = i < d ? prev[i] : -1; // V[d-1][k+1]
+      const xDel = i > 0 ? Vs[prevOff + i - 1] : -1; // V[d-1][k-1]
+      const xIns = i < d ? Vs[prevOff + i] : -1; // V[d-1][k+1]
       const canR = xDel !== -1 && xDel < N;
       const canA = xIns !== -1 && xIns - 1 - k < M;
       if (!canR && !canA) {
-        cur[i] = -1;
+        Vs[curOff + i] = -1;
         continue;
       }
       // Deletion iff byDel >= byIns, byDel = canR ? xDel : -2,
@@ -99,7 +114,7 @@ function editRuns(A, B) {
         x++;
         y++;
       }
-      cur[i] = x;
+      Vs[curOff + i] = x;
       if (x === N && y === M) {
         dFinal = d;
         kFinal = k;
@@ -108,7 +123,7 @@ function editRuns(A, B) {
         break;
       }
     }
-    Vs.push(cur);
+    vsLen = curOff + d + 1;
     if (found) break;
   }
   if (dFinal === -1) throw new Error('makefun-diff: the search ended without reaching both ends');
@@ -119,10 +134,10 @@ function editRuns(A, B) {
   let k = kFinal;
   let x = N;
   while (d > 0) {
-    const prev = Vs[d - 1];
+    const prevOff = vsOffset(d - 1);
     const i = (k + d) >> 1;
-    const xDel = i > 0 ? prev[i - 1] : -1;
-    const xIns = i < d ? prev[i] : -1;
+    const xDel = i > 0 ? Vs[prevOff + i - 1] : -1;
+    const xIns = i < d ? Vs[prevOff + i] : -1;
     const canR = xDel !== -1 && xDel < N;
     const canA = xIns !== -1 && xIns - 1 - k < M;
     const isDel = canR && (!canA || xDel >= xIns - 1);
