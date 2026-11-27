@@ -1,7 +1,7 @@
 # Diff Two Texts Faster
 
 [![make.fun](https://img.shields.io/badge/make.fun-LIVE-brightgreen)](https://make.fun/bounty/diff-speed-01-run-20261126)
-[![Node.js](https://img.shields.io/badge/node-22_LIVE-brightgreen)](https://nodejs.org)
+[![Node.js](https://img.shields.io/badge/node-22_LIVE-brightgreen)](https://nodejs.org/en/download)
 [![Tests](https://img.shields.io/badge/tests-LIVE-brightgreen)](https://make.fun/bounty/diff-speed-01-run-20261126)
 
 A faster drop-in for **makefun-diff 1.0.0** — a line diff that answers
